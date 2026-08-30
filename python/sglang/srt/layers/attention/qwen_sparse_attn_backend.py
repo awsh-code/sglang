@@ -577,17 +577,40 @@ class QwenSparseAttnBackend(AttentionBackend):
             raise ValueError("QSA extend write plan requires extend_seq_lens")
         extend_lens = extend_lens.long()[: lengths.numel()]
         prefix_lens = (lengths - extend_lens).clamp_min(0)
+        # mix_with_running() (--enable-mixed-chunk) injects running/decode
+        # requests into an otherwise-EXTEND-shaped MIXED batch with
+        # extend_len forced to 1 (ScheduleBatch.mix_with_running:
+        # req.set_extend_range(full_len - 1, full_len)). Those rows are
+        # real decode continuations, not prefill: their "prefix_len"
+        # (full_len - 1) is not a shared, page-aligned prefix at all, so
+        # the ratio-alignment invariant below does not apply to them --
+        # route them through the same block range the pure-DECODE path
+        # uses. Genuine extend rows (extend_len > 1) keep the original
+        # prefix/extend formula and the alignment assert, so any *other*
+        # real misalignment still fails loud instead of silently taking
+        # the wrong path.
+        is_injected_decode_row = extend_lens == 1
         # Prefix sharing is page-granular and the page is a ratio
         # multiple, so a matched prefix always covers whole groups. A
         # misaligned prefix would leave a shared group half-written.
-        torch._assert_async((prefix_lens % ratio == 0).all())
-        # Each row spans at most ceil(extend_len / ratio) blocks, so the
-        # token count and row count bound the plan without a sync.
+        # (Only real extend rows are covered by this invariant --
+        # injected decode rows are masked out above.)
+        torch._assert_async(
+            ((prefix_lens % ratio == 0) | is_injected_decode_row).all()
+        )
+        decode_start_blocks = end_blocks - (lengths % ratio == 0).long()
+        extend_start_blocks = prefix_lens // ratio
+        start_blocks = torch.where(
+            is_injected_decode_row, decode_start_blocks, extend_start_blocks
+        )
+        # Each row spans at most ceil(extend_len / ratio) blocks for real
+        # extend rows, or exactly one block for injected decode rows, so
+        # the token count and row count bound the plan without a sync.
         capacity = int(forward_batch.input_ids.numel()) // ratio + int(lengths.numel())
         row_token_starts = torch.cumsum(extend_lens, 0) - extend_lens
         return self._qsa_write_plan(
             token_slot_table=token_slot_table,
-            start_blocks=prefix_lens // ratio,
+            start_blocks=start_blocks,
             end_blocks=end_blocks,
             capacity=capacity,
             compress_ratio=ratio,
